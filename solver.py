@@ -66,12 +66,12 @@ class RoomMaintenance(BaseModel):
 
 class ActivityMaintenance(BaseModel):
     """Suspension d'une activité entière sur une période (ex: NCT suspendue
-    S31-S36, hors site PSSL/LFB/CDL suspendus S28-S36) - bloque TOUT LE MONDE,
+    S31-S36, hors site PSSL/LFB suspendus S28-S36) - bloque TOUT LE MONDE,
     pas un médecin en particulier. Distinct de RoomMaintenance (dédié à Coro)
     pour rester simple : une période + une liste d'activités concernées."""
     start_date: str
     end_date: str
-    activities: List[str]  # ex: ["NCT"] ou ["PSSL", "LFB", "CDL"]
+    activities: List[str]  # ex: ["NCT"] ou ["PSSL", "LFB"]
     reason: Optional[str] = None
 
 class PartialAbsence(BaseModel):
@@ -95,7 +95,7 @@ class GenerateWeekRequest(BaseModel):
     vacations: List[Vacation] = []
     congres: List[Vacation] = []      # même structure que vacations : doctor_id, start_date, end_date
     room_maintenance: List[RoomMaintenance] = []  # salle de coro indisponible sur une période
-    activity_maintenance: List[ActivityMaintenance] = []  # NCT/PSSL/LFB/CDL suspendus sur une période (confirmé utilisateur 29/07/2026)
+    activity_maintenance: List[ActivityMaintenance] = []  # NCT/PSSL/LFB suspendus sur une période (confirmé utilisateur 29/07/2026)
     partial_absences: List[PartialAbsence] = []   # absence ponctuelle par créneau précis (voir modèle ci-dessus)
     weekend_mode: Literal["CH", "ROTATION"] = "ROTATION"
     last_nct_doctor: Optional[str] = None  # W ou M
@@ -232,10 +232,10 @@ def is_room_under_maintenance(day: date, slot: str, room_maintenance: List["Room
 
 
 def is_activity_suspended(day: date, activity_or_row: str, activity_maintenance: List["ActivityMaintenance"]) -> bool:
-    """Activité entière suspendue ce jour-là (NCT, ou hors site PSSL/LFB/CDL) -
+    """Activité entière suspendue ce jour-là (NCT, ou hors site PSSL/LFB) -
     bloque tout le monde, indépendamment du médecin. `activity_or_row` peut
     être le nom d'activité solveur (ex: "NCT") ou le nom de la ligne hors
-    site sans préfixe (ex: "PSSL", "LFB", "CDL")."""
+    site sans préfixe (ex: "PSSL", "LFB")."""
     for m in activity_maintenance:
         start = date.fromisoformat(m.start_date)
         end = date.fromisoformat(m.end_date)
@@ -300,7 +300,6 @@ HISTORICAL_PATTERNS_SKIP_ROW_KEYS = {
     "1/2 journée off Matin",
     "1/2 journée off Après-midi",
     "Matin - Visite",
-    "Hors site - CDL",
     "Hors site - IRM",
     "Hors site - Scinti",
     "Hors site - LFB",
@@ -337,13 +336,9 @@ def is_solver_historical_row_key(row_key: str) -> bool:
 
 # Règles fixes hors site (confirmées avec l'utilisateur le 26/07/2026, PAS
 # déduites de l'historique comme Cs/ETT/EE) :
-# - IRM, CDL, Scinti : ne bloquent que le MATIN (le médecin reste disponible
+# - IRM, Scinti : ne bloquent que le MATIN (le médecin reste disponible
 #   l'après-midi pour d'autres activités).
 # - LFB, PSSL : bloquent la JOURNÉE ENTIÈRE (matin ET après-midi).
-# - CDL : H toujours prioritaire ; O uniquement si H est déjà pris ailleurs ce
-#   jour-là (pas seulement en vacances - géré via priorité dans l'objectif,
-#   pas via une exclusion a priori, pour laisser le solveur choisir O si H est
-#   occupé par autre chose ce jour précis).
 HORS_SITE_CONFIG = {
     # IRM : créneaux fixes (lundi matin, vendredi après-midi), S uniquement,
     # non-exclusif (S peut cumuler une autre activité sauf Cs/ETT/Stress).
@@ -359,14 +354,7 @@ HORS_SITE_CONFIG = {
                                 "R": [("MARDI", "matin")],
                                 "T": [("LUNDI", "matin"), ("MERCREDI", "matin")],
                             }},
-    # CDL : mardi matin uniquement (confirmé utilisateur 28/07/2026, remplace
-    # "n'importe quel jour"), V prioritaire, O en repli si V indisponible.
-    "Hors site - CDL":    {"allowed": ["V", "O"], "full_day": False,
-                            "fixed_slots_by_doctor": {
-                                "V": [("MARDI", "matin")],
-                                "O": [("MARDI", "matin")],
-                            },
-                            "priority": ["V", "O"]},
+    # CDL : supprimée définitivement (12/2026 - plus d'activité CDL).
     # LFB et PSSL : rotations à référence externe (1 semaine sur 3 / 1 jeudi
     # sur 3 / 1 mardi sur 2) - PAS gérées ici, désignées en entrée comme
     # VISITE (voir lfb_doctor / pssl_b_active / pssl_z_active plus bas dans
@@ -673,7 +661,7 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
     # fois par le passé. Les activités "Hors site" (2ter, juste après) ont
     # leurs propres règles fixes, distinctes de ce mécanisme.
 
-    # --- 2ter. Activités hors site à règles fixes (IRM, CDL, Scinti, LFB, PSSL) ---
+    # --- 2ter. Activités hors site à règles fixes (IRM, Scinti, LFB, PSSL) ---
     # Contrairement à 2bis (Cs/ETT/EE, déduit de l'historique), celles-ci ont des
     # pools de médecins fixes confirmés par l'utilisateur - pas une inférence de
     # données. Si le front envoie aussi ces row_key dans historical_patterns (par
@@ -703,9 +691,9 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
 
         if fixed_slots_by_doctor:
             # Créneaux fixes forcés par médecin (ex: Scinti R=mardi matin,
-            # T=lundi+mercredi matin ; CDL V=mardi matin avec repli O). Un
+            # T=lundi+mercredi matin). Un
             # seul médecin authentiquement présent par (jour, créneau) - si
-            # plusieurs médecins ont le même (jour, créneau) fixe (ex: CDL
+            # plusieurs médecins ont le même (jour, créneau) fixe (ex:
             # V et O tous les deux "mardi matin"), la priorité (config
             # "priority") désigne qui gagne réellement, l'autre reste à 0
             # ce jour-là (repli seulement si le prioritaire est absent).
@@ -799,7 +787,7 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
                 x[(doc_id, d_idx, "matin", activity_name)] = var
                 day_vars[doc_id] = var
 
-                # Priorité (ex: CDL, V > O) : bonus fort pour le 1er de la
+                # Priorité (liste `priority`) : bonus fort pour le 1er de la
                 # liste `priority`, pour que le solveur le choisisse toujours
                 # sauf s'il est indisponible/occupé ailleurs ce jour-là.
                 if priority and doc_id in priority:
@@ -1158,7 +1146,7 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
     # ETT salle 1/2, Apm - Stress, Apm - Cs PSS ou Apm - Cs Tessée (le "pool
     # clinique" de l'après-midi), à l'EXCLUSION de tout médecin qui, ce même
     # jour (n'importe quel créneau), fait CORO, RYTHMO, ou une activité hors
-    # site (CDL/IRM/Scinti/LFB/PSSL).
+    # site (IRM/Scinti/LFB/PSSL).
     # Mercredi/jeudi/vendredi : Entrées PSS = automatiquement le même médecin
     # que le cardiologue de garde de l'après-midi (Garde Midi) ce jour-là -
     # pas un choix séparé, un jumelage direct.
@@ -1648,7 +1636,7 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
     # --- 5bis. REEDUC (obligatoire, 1 médecin exactement, Lundi/Mercredi/Vendredi am) ---
     # Mercredi : S fortement privilégié, R/K seulement en repli si S
     # indisponible (confirmé utilisateur 28/07/2026) - même mécanisme que la
-    # priorité CDL (V>O) : bonus fort pour S, pas une exclusion de R/K, pour
+    # priorité hors site : bonus fort pour S, pas une exclusion de R/K, pour
     # que le solveur les choisisse quand même si S est vraiment absent.
     reeduc_priority_bonus = []
     for d_idx, day_nm in enumerate(DAY_NAMES_FR):

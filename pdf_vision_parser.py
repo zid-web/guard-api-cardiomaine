@@ -21,7 +21,7 @@ NUM_TO_DOCTOR = {
 EXPECTED_ROWS = [
     "Astreintes ATL Matin", "Astreintes ATL Midi", "Astreintes ATL Nuit",
     "Garde Matin", "Garde Midi", "Garde Nuit",
-    "Hors site - NCT", "Hors site - CDL", "Hors site - IRM",
+    "Hors site - NCT", "Hors site - IRM",
     "Hors site - Scinti", "Hors site - LFB", "Hors site - PSSL",
     "Matin - Cs PSS", "Matin - Cs Tessée", "Matin - Stress",
     "Matin - ETT salle 1", "Matin - ETT salle 2",

@@ -1076,9 +1076,15 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
     # pool correspondant, pour chaque case où une infirmière est déjà
     # présente. Bonus fort (pas une obligation dure) pour rester robuste si
     # personne du pool n'est disponible ce jour-là.
+    # Val peut faire binôme avec **tous** les médecins (consigne 05/10/2026, rappelée
+    # 12/2026 : le solveur proposait systématiquement Z). Pour ses cases : pool élargi,
+    # pas de bonus de fidélité historique (qui figeait Z) et rotation encouragée
+    # (pénalité si un même médecin l'accompagne sur plusieurs demi-journées).
+    VAL_PARTNER_EXCLUDED = NURSES | {"CH", "FV", "I"}
+    val_partner_pool = sorted(d for d in medecins_map if d not in VAL_PARTNER_EXCLUDED)
+    val_partner_by_doc: Dict[str, Dict[tuple, List[Any]]] = {}
     for row_key in STRESS_ROWS | EE_ROWS:
         slot = "matin" if row_key.startswith("Matin") else "am"
-        pool = STRESS_PARTNER_POOL if row_key in STRESS_ROWS else EE_PARTNER_POOL
         for day_name in DAY_NAMES_FR[:5]:
             existing_here = (req.existing_schedule or {}).get(f"{row_key}||{day_name}", [])
             if not any(n in existing_here for n in NURSES):
@@ -1087,6 +1093,14 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
                 continue  # un partenaire est déjà saisi manuellement, ne pas y toucher
             d_idx = DAY_NAMES_FR.index(day_name)
             activity_name = f"HIST::{row_key}"
+            val_cell = {n for n in existing_here if n in NURSES} == {"Val"}
+            if val_cell:
+                pool = val_partner_pool
+                hist = historical_vars.get((row_key, d_idx))
+                if hist:
+                    historical_vars[(row_key, d_idx)] = {d: (v, 0) for d, (v, _f) in hist.items()}
+            else:
+                pool = STRESS_PARTNER_POOL if row_key in STRESS_ROWS else EE_PARTNER_POOL
             partner_vars = []
             for doc_id in pool:
                 if doc_id not in medecins_map:
@@ -1098,6 +1112,8 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
                     var = model.NewBoolVar(f"nurse_partner_{doc_id}_{d_idx}_{row_key}")
                     x[(doc_id, d_idx, slot, activity_name)] = var
                 partner_vars.append(var)
+                if val_cell:
+                    val_partner_by_doc.setdefault(doc_id, {}).setdefault((d_idx, slot), []).append(var)
             if partner_vars:
                 model.Add(sum(partner_vars) <= 1)
                 has_partner = model.NewBoolVar(f"has_partner_{d_idx}_{row_key}")
@@ -1109,6 +1125,19 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
                     f"{row_key} ({day_name}) : aucun médecin du pool partenaire disponible "
                     f"pour accompagner l'infirmière - créneau incomplet cette semaine."
                 )
+
+    # Rotation des binômes de Val : chaque demi-journée au-delà de la première avec
+    # le même médecin est pénalisée (EE1 + EE2 d'un même créneau comptent une fois).
+    for doc_id, by_half in val_partner_by_doc.items():
+        halves = []
+        for (d_idx, slot), vs in by_half.items():
+            h = model.NewBoolVar(f"val_partner_half_{doc_id}_{d_idx}_{slot}")
+            model.AddMaxEquality(h, vs)
+            halves.append(h)
+        if len(halves) > 1:
+            excess = model.NewIntVar(0, len(halves), f"val_partner_excess_{doc_id}")
+            model.Add(excess >= sum(halves) - 1)
+            hors_site_priority_bonus.append(-30 * excess)
 
     # --- Doublon Cs (préférence forte, pas absolue - confirmé utilisateur
     # 29/07/2026) : Z lundi après-midi, H mardi après-midi - le même médecin

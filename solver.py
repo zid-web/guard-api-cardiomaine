@@ -1041,6 +1041,19 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
         if is_on_vacation(doc_id, days[d_idx], req.vacations) or is_on_vacation(doc_id, days[d_idx], req.congres):
             warnings.append(f"{row_key} ({day_name}) : {doc_id} en congé - créneau fixe non couvert cette semaine.")
             continue
+        # Garde de nuit du dimanche précédent : la 1/2 journée de repos du lundi prime sur le
+        # créneau fixe (ex. P de garde dimanche + Cs PM lundi apm : les deux règles dures
+        # rendaient la semaine infaisable, S5 2027).
+        if (
+            day_name == DAY_NAMES_FR[0]
+            and doc_id == req.previous_sunday_guard_doctor
+            and slot == target_off_slot_after_night_guard(doc_id, day_name)
+            and not (_is_rythmo_day(doc_id, day_name) and slot in _rythmo_slots_for(doc_id, day_name))
+        ):
+            warnings.append(
+                f"{row_key} ({day_name}) : {doc_id} de garde dimanche dernier, en repos - créneau fixe non couvert."
+            )
+            continue
 
         activity_name = f"HIST::{row_key}"
         var = x.get((doc_id, d_idx, slot, activity_name))
@@ -2628,10 +2641,13 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
             # Les consignes de l'appli ne doivent jamais rendre la semaine infaisable :
             # on régénère sans elles (l'appli les applique ensuite après génération).
             retry = generate_week(req.model_copy(update={"app_rules": None}))
-            retry.warnings.append(
-                "Consignes de l'appli (app_rules) incompatibles avec les règles du solveur cette semaine : "
-                "génération sans elles, règles appliquées après génération."
-            )
+            # Sans les consignes non plus : le blocage vient des règles propres du solveur,
+            # inutile d'accuser les consignes de l'appli.
+            if not any("Aucune solution" in w for w in retry.warnings):
+                retry.warnings.append(
+                    "Consignes de l'appli (app_rules) incompatibles avec les règles du solveur cette semaine : "
+                    "génération sans elles, règles appliquées après génération."
+                )
             return retry
         warnings.append("Aucune solution trouvée par le solveur")
 

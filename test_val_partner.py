@@ -30,3 +30,23 @@ def test_val_partenaires_varies():
     assert docs.count("Z") <= 1, partners
     assert len(set(docs)) >= len(docs) - 1, partners
     assert not set(docs) & {"Val", "Véro", "Laura", "CH", "FV", "I"}, partners
+
+
+def test_vero_laura_partenaires_varies():
+    req = _req()
+    cells = [("Matin - Stress", "LUNDI"), ("Matin - Stress", "MARDI"), ("Matin - Stress", "JEUDI"), ("Matin - Stress", "VENDREDI")]
+    req.existing_schedule = {f"{r}||{d}": ["Véro"] for r, d in cells[:3]}
+    req.existing_schedule["Matin - Stress||VENDREDI"] = ["Laura"]
+    req.historical_patterns = {"Matin - Stress": {d: {"eligible_doctors": ["Z"], "frequency": {"Z": 40}} for _, d in cells}}
+    r = generate_week(req)
+    partners = {}
+    for a in r.assignments:
+        for row, day in cells:
+            if a.day_name == day and a.activity == "Stress" and a.slot == "matin":
+                partners[day] = a.doctor
+    vero = [partners.get(d) for _, d in cells[:3] if partners.get(d)]
+    assert len(vero) >= 2, partners
+    assert vero.count("Z") <= 1, partners
+    assert len(set(vero)) == len(vero), partners
+    # Hors pool Stress historique (Z,B,D,H,G,S,K) : possible désormais
+    assert "VENDREDI" in partners, partners

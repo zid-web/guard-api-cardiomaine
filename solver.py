@@ -181,7 +181,7 @@ ACTIVITIES = ["ASTREINTE", "GARDE", "CORO", "NCT", "REEDUC", "PRE_OP", "RYTHMO"]
 
 # Infirmières (Val, Véro, Laura) - binôme obligatoire avec un médecin sur
 # Stress/EE (confirmé utilisateur 31/07/2026, même pools que côté front
-# lib/nurse-rules.ts). Le solveur ne gère PAS le placement de l'infirmière
+# lib/nurse-rules.ts ; tous les médecins depuis 12/2026, voir plus bas). Le solveur ne gère PAS le placement de l'infirmière
 # elle-même (positionnée par le front via existing_schedule) - seulement la
 # proposition du médecin partenaire pour les cases où elle est déjà présente.
 NURSES = {"Val", "Véro", "Laura"}
@@ -1076,10 +1076,11 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
     # pool correspondant, pour chaque case où une infirmière est déjà
     # présente. Bonus fort (pas une obligation dure) pour rester robuste si
     # personne du pool n'est disponible ce jour-là.
-    # Val peut faire binôme avec **tous** les médecins (consigne 05/10/2026, rappelée
-    # 12/2026 : le solveur proposait systématiquement Z). Pour ses cases : pool élargi,
-    # pas de bonus de fidélité historique (qui figeait Z) et rotation encouragée
-    # (pénalité si un même médecin l'accompagne sur plusieurs demi-journées).
+    # Val, Véro et Laura peuvent faire binôme avec **tous** les médecins (Val :
+    # consigne 05/10/2026 ; Véro/Laura : 12/2026 — le solveur proposait
+    # systématiquement Z). Pour leurs cases : pool élargi, pas de bonus de fidélité
+    # historique (qui figeait Z) et rotation encouragée (pénalité si un même médecin
+    # accompagne une même infirmière sur plusieurs demi-journées).
     VAL_PARTNER_EXCLUDED = NURSES | {"CH", "FV", "I"}
     val_partner_pool = sorted(d for d in medecins_map if d not in VAL_PARTNER_EXCLUDED)
     val_partner_by_doc: Dict[str, Dict[tuple, List[Any]]] = {}
@@ -1093,7 +1094,9 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
                 continue  # un partenaire est déjà saisi manuellement, ne pas y toucher
             d_idx = DAY_NAMES_FR.index(day_name)
             activity_name = f"HIST::{row_key}"
-            val_cell = {n for n in existing_here if n in NURSES} == {"Val"}
+            nurses_here = sorted(n for n in existing_here if n in NURSES)
+            val_cell = bool(nurses_here)
+            nurse_key = "+".join(nurses_here)
             if val_cell:
                 pool = val_partner_pool
                 hist = historical_vars.get((row_key, d_idx))
@@ -1113,7 +1116,7 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
                     x[(doc_id, d_idx, slot, activity_name)] = var
                 partner_vars.append(var)
                 if val_cell:
-                    val_partner_by_doc.setdefault(doc_id, {}).setdefault((d_idx, slot), []).append(var)
+                    val_partner_by_doc.setdefault((nurse_key, doc_id), {}).setdefault((d_idx, slot), []).append(var)
             if partner_vars:
                 model.Add(sum(partner_vars) <= 1)
                 has_partner = model.NewBoolVar(f"has_partner_{d_idx}_{row_key}")
@@ -1126,16 +1129,17 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
                     f"pour accompagner l'infirmière - créneau incomplet cette semaine."
                 )
 
-    # Rotation des binômes de Val : chaque demi-journée au-delà de la première avec
-    # le même médecin est pénalisée (EE1 + EE2 d'un même créneau comptent une fois).
-    for doc_id, by_half in val_partner_by_doc.items():
+    # Rotation des binômes de chaque infirmière : chaque demi-journée au-delà de la
+    # première avec le même médecin est pénalisée (EE1 + EE2 d'un créneau comptent une fois).
+    for (nurse_key, doc_id), by_half in val_partner_by_doc.items():
+        tag = f"{re.sub(r'[^A-Za-z0-9]', '_', nurse_key)}_{doc_id}"
         halves = []
         for (d_idx, slot), vs in by_half.items():
-            h = model.NewBoolVar(f"val_partner_half_{doc_id}_{d_idx}_{slot}")
+            h = model.NewBoolVar(f"nurse_partner_half_{tag}_{d_idx}_{slot}")
             model.AddMaxEquality(h, vs)
             halves.append(h)
         if len(halves) > 1:
-            excess = model.NewIntVar(0, len(halves), f"val_partner_excess_{doc_id}")
+            excess = model.NewIntVar(0, len(halves), f"nurse_partner_excess_{tag}")
             model.Add(excess >= sum(halves) - 1)
             hors_site_priority_bonus.append(-30 * excess)
 

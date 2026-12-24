@@ -18,7 +18,7 @@ from datetime import date, timedelta
 from typing import List, Optional
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 import anthropic
 
 from llm_json import parse_llm_json
@@ -34,18 +34,22 @@ from solver import (
     DAY_NAMES_FR,
 )
 
-client = anthropic.Anthropic()  # lit ANTHROPIC_API_KEY depuis les variables d'environnement
+MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6")
+client = anthropic.Anthropic(timeout=45.0, max_retries=1)  # lit ANTHROPIC_API_KEY depuis les variables d'environnement
 
 # ============================================================
 # Modèles
 # ============================================================
 
 class VoiceCommandRequest(BaseModel):
-    text: str                      # texte transcrit ("demain S remplace B en garde")
+    text: str = Field(min_length=1, max_length=4000)  # texte transcrit ("demain S remplace B en garde")
     reference_date: str            # date du jour, format YYYY-MM-DD (envoyée par le frontend)
-    known_doctors: List[str]       # liste des codes médecins valides, ex: ["W","O","M","A","Z","CH","FV"]
+    known_doctors: List[str] = Field(max_length=100)  # liste des codes médecins valides, ex: ["W","O","M","A","Z","CH","FV"]
     # Le planning complet actuel (pour reconstruire la requête de génération après modification)
-    current_week_request: GenerateWeekRequest
+    current_week_request: Optional[GenerateWeekRequest] = None
+    # True : interprète seulement, sans relancer le solveur. L'appli applique elle-même les
+    # consignes (case par case) ; recalculer toute la semaine était long et inutile.
+    interpret_only: bool = False
 
 
 class ParsedCommand(BaseModel):
@@ -66,8 +70,9 @@ class ParsedCommand(BaseModel):
 
 
 class VoiceCommandResponse(BaseModel):
-    parsed_command: ParsedCommand
-    updated_schedule: GenerateWeekResponse
+    parsed_command: ParsedCommand          # première consigne (anciens clients)
+    parsed_commands: List[ParsedCommand] = []  # toutes les consignes comprises
+    updated_schedule: Optional[GenerateWeekResponse] = None
     message: str                   # résumé lisible pour confirmation à l'utilisateur
 
 
@@ -285,6 +290,17 @@ def _parse_command_items(data, known_doctors: List[str]) -> List[ParsedCommand]:
     return cmds
 
 
+def _check_dates(cmd: ParsedCommand) -> ParsedCommand:
+    """Refuse une date illisible (ValueError → 422) et une période inversée ou démesurée."""
+    start = date.fromisoformat(cmd.date)
+    end = date.fromisoformat(cmd.end_date) if cmd.end_date else start
+    if end < start:
+        raise ValueError(f"période inversée ({cmd.date} → {cmd.end_date})")
+    if (end - start).days > 366:
+        raise ValueError("période de plus d'un an")
+    return cmd
+
+
 def parse_commands_with_claude(text: str, reference_date: str, known_doctors: List[str]) -> List[ParsedCommand]:
     user_prompt = f"""Date de référence (aujourd'hui) : {reference_date}
 Médecins connus (codes valides) : {", ".join(known_doctors)}
@@ -294,7 +310,7 @@ Consigne à interpréter : "{text}"
 
     try:
         response = client.messages.create(
-            model="claude-sonnet-4-6",
+            model=MODEL,
             max_tokens=2000,
             system=SYSTEM_PROMPT,
             messages=[{"role": "user", "content": user_prompt}],
@@ -307,7 +323,7 @@ Consigne à interpréter : "{text}"
         for cmd in cmds:
             if (cmd.activity or "").upper() == "NCT" and (cmd.slot or "").lower() != "nuit":
                 cmd = cmd.model_copy(update={"slot": "nuit"})
-            normalized.append(cmd)
+            normalized.append(_check_dates(cmd))
         return normalized
     except (json.JSONDecodeError, KeyError, ValueError, TypeError, ValidationError) as e:
         raise HTTPException(
@@ -315,9 +331,11 @@ Consigne à interpréter : "{text}"
             detail=f"Impossible d'interpréter la consigne vocale : {str(e)}"
         )
     except Exception as e:
+        # Le détail (clé refusée, quota, modèle retiré…) reste dans les journaux Render.
+        print(f"[voice] appel Claude en échec: {type(e).__name__}: {e}", flush=True)
         raise HTTPException(
             status_code=502,
-            detail=f"Erreur lors de l'appel au service d'interprétation : {str(e)}"
+            detail="Le service d'interprétation des consignes est indisponible. Réessayez dans un instant."
         )
 
 
@@ -373,38 +391,29 @@ def resolve_row_key(slot: str, activity: str) -> Optional[str]:
     return _SLOT_ACTIVITY_TO_ROW_KEY.get((sl, act))
 
 
-def apply_command_to_schedule(
-    cmd: ParsedCommand,
-    current_request: GenerateWeekRequest,
-) -> GenerateWeekResponse:
-    """
-    Force le médecin `doctor_in` sur le créneau demandé, en écrasant toute
-    saisie existante à cet endroit, puis relance le solveur.
-    Le solveur recalcule alors automatiquement TOUT le reste du planning
-    (équité, séquences, repos, alternances) en tenant compte de cette contrainte.
-    """
-    row_key = resolve_row_key(cmd.slot, cmd.activity)
-    if row_key is None:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Combinaison créneau/activité non reconnue : {cmd.slot} / {cmd.activity}"
-        )
-
-    target_date = date.fromisoformat(cmd.date)
-    day_name = DAY_NAMES_FR[target_date.weekday()]
-
-    # Reconstruit existing_schedule à partir de celui déjà présent (préserve les autres saisies)
-    existing = dict(current_request.existing_schedule or {})
-    existing[f"{row_key}||{day_name}"] = [cmd.doctor_in]
-
-    updated_request = current_request.model_copy(update={"existing_schedule": existing})
-
-    return generate_week(updated_request)
-
-
 # ============================================================
 # Point d'entrée combiné (à appeler depuis l'endpoint FastAPI)
 # ============================================================
+
+def describe_command(cmd: ParsedCommand) -> str:
+    if cmd.command_type == "room_maintenance":
+        slots = " et ".join(cmd.slots or ["matin", "am"])
+        return f"salle de coro indisponible ({slots}) du {cmd.date} au {cmd.end_date or cmd.date}"
+    if cmd.command_type == "partial_absence":
+        return f"{cmd.doctor_in} absent(e) le {cmd.date} ({', '.join(cmd.slots or [cmd.slot])})"
+    if cmd.command_type == "removal":
+        return f"retrait de {cmd.doctor_out or 'tout le monde'} le {cmd.date} ({cmd.slot}, {cmd.activity})"
+    replaced = f" à la place de {cmd.doctor_out}" if cmd.doctor_out else ""
+    return f"{cmd.doctor_in} le {cmd.date} ({cmd.slot}, {cmd.activity}){replaced}"
+
+
+def interpretation_message(commands: List[ParsedCommand]) -> str:
+    """Ce qui a été COMPRIS : l'appli annonce elle-même ce qu'elle a réellement appliqué."""
+    message = "Compris : " + " ; ".join(describe_command(c) for c in commands) + "."
+    if any(c.confidence == "low" for c in commands):
+        message += " ⚠️ Interprétation incertaine — vérifiez le planning."
+    return message
+
 
 def handle_voice_command(req: VoiceCommandRequest) -> VoiceCommandResponse:
     commands = parse_commands_with_claude(req.text, req.reference_date, req.known_doctors)
@@ -424,6 +433,13 @@ def handle_voice_command(req: VoiceCommandRequest) -> VoiceCommandResponse:
                 status_code=422,
                 detail=f"Médecin '{parsed.doctor_in}' non reconnu. Médecins valides : {req.known_doctors}"
             )
+
+    if req.interpret_only or req.current_week_request is None:
+        return VoiceCommandResponse(
+            parsed_command=commands[0],
+            parsed_commands=commands,
+            message=interpretation_message(commands),
+        )
 
     # Applique toutes les contraintes (affectations, maintenance salle, absences
     # ponctuelles), puis un seul generate_week (utile si plusieurs consignes
@@ -521,6 +537,7 @@ def handle_voice_command(req: VoiceCommandRequest) -> VoiceCommandResponse:
 
     return VoiceCommandResponse(
         parsed_command=parsed,
+        parsed_commands=commands,
         updated_schedule=updated_schedule,
         message=message,
     )

@@ -143,3 +143,26 @@ def test_manque_de_temps_n_est_pas_une_impossibilite(monkeypatch):
     assert r.solve_status == "UNKNOWN"
     assert not any("Aucune solution" in w or "Blocage" in w for w in r.warnings)
     assert any("manqué de temps" in w for w in r.warnings)
+
+
+def test_vocal_activite_jamais_supposee():
+    """24/12/2026 : « retire S de LFB » était compris « garde de nuit »."""
+    assert '"LFB"' in voice_command.SYSTEM_PROMPT and "N'INVENTE JAMAIS l'activité" in voice_command.SYSTEM_PROMPT
+    cmd = voice_command._parse_command_items(
+        {"command_type": "removal", "date": "2027-02-18", "slot": None, "activity": None, "doctor_out": "S"}, ["S"])[0]
+    assert (cmd.activity, cmd.confidence, cmd.doctor_out) == ("", "low", "S")
+    for slot, activity, row in [("matin", "LFB", "Hors site - LFB"), ("am", "CS PSS", "Apm - Cs PSS"),
+                                ("matin", "VISITE", "Matin - Visite"), ("nuit", "GARDE", "Garde Nuit")]:
+        assert voice_command.resolve_row_key(slot, activity) == row
+    assert voice_command.resolve_row_key("matin", "") is None
+
+
+def test_case_hors_site_videe_reste_vide():
+    """LFB / PSSL vidées par l'admin : non remplies, et le médecin redevient disponible."""
+    cleared = [{"row": "Hors site - LFB", "day": "JEUDI"}, {"row": "Hors site - PSSL", "day": "JEUDI"}]
+    kw = dict(week_start_date="2027-02-15", lfb_doctor="S", pssl_doctor="B")
+    sites = lambda r: sorted((a.activity, a.doctor) for a in r.assignments if a.activity in ("LFB", "PSSL"))
+    assert sites(generate_week(GenerateWeekRequest(**_body(**kw)))) == [("LFB", "S"), ("PSSL", "B")]
+    for rules in ({"cleared_cells": cleared}, {"closed_slots": cleared}):
+        r = generate_week(GenerateWeekRequest(**_body(**kw, app_rules=rules)))
+        assert r.solve_status == "OPTIMAL" and not r.relaxed and sites(r) == []

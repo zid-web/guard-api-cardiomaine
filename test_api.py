@@ -143,3 +143,15 @@ def test_manque_de_temps_n_est_pas_une_impossibilite(monkeypatch):
     assert r.solve_status == "UNKNOWN"
     assert not any("Aucune solution" in w or "Blocage" in w for w in r.warnings)
     assert any("manqué de temps" in w for w in r.warnings)
+
+
+def test_vocal_activite_jamais_supposee():
+    """24/12/2026 : « retire S de LFB » était compris « garde de nuit »."""
+    assert '"LFB"' in voice_command.SYSTEM_PROMPT and "N'INVENTE JAMAIS l'activité" in voice_command.SYSTEM_PROMPT
+    cmd = voice_command._parse_command_items(
+        {"command_type": "removal", "date": "2027-02-18", "slot": None, "activity": None, "doctor_out": "S"}, ["S"])[0]
+    assert (cmd.activity, cmd.confidence, cmd.doctor_out) == ("", "low", "S")
+    for slot, activity, row in [("matin", "LFB", "Hors site - LFB"), ("am", "CS PSS", "Apm - Cs PSS"),
+                                ("matin", "VISITE", "Matin - Visite"), ("nuit", "GARDE", "Garde Nuit")]:
+        assert voice_command.resolve_row_key(slot, activity) == row
+    assert voice_command.resolve_row_key("matin", "") is None

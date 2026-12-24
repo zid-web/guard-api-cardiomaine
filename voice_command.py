@@ -56,7 +56,7 @@ class ParsedCommand(BaseModel):
     command_type: str = "assignment"  # "assignment" | "room_maintenance" | "partial_absence" | "removal"
     date: str                      # YYYY-MM-DD résolu (date de début pour room_maintenance)
     slot: str                      # "matin" | "am" | "nuit" (ignoré pour room_maintenance)
-    activity: str                  # "ASTREINTE" | "GARDE" | "CORO" | "NCT" (ignoré hors "assignment")
+    activity: str                  # voir SYSTEM_PROMPT ; "" = non précisée dans le texte
     doctor_out: Optional[str] = None   # médecin remplacé (None si simple ajout)
     # Optional à la validation brute : Claude renvoie parfois null ; normalisé ensuite.
     # Obligatoire uniquement pour command_type="assignment" (voir _parse_command_items).
@@ -92,7 +92,7 @@ Il existe QUATRE types de consigne possibles, distingués par "command_type" :
   "command_type": "assignment",
   "date": "YYYY-MM-DD",
   "slot": "matin" | "am" | "nuit" | "weekend",
-  "activity": "ASTREINTE" | "GARDE" | "CORO" | "NCT" | "VACANCES" | "CONGE" | "CONGRES" | "RYTHMO" | "PRE_OP" | "REEDUC",
+  "activity": "ASTREINTE" | "GARDE" | "CORO" | "NCT" | "RYTHMO" | "PRE_OP" | "REEDUC" | "LFB" | "PSSL" | "IRM" | "SCINTI" | "VISITE" | "ENTREES PSS" | "CS PSS" | "CS TESSEE" | "ETT SALLE 1" | "ETT SALLE 2" | "ETT TESSE" | "STRESS" | "EE1" | "EE2" | "VACANCES" | "CONGE" | "CONGRES" | null,
   "doctor_out": "CODE_MEDECIN ou null",
   "doctor_in": "CODE_MEDECIN",
   "confidence": "high" | "low"
@@ -136,14 +136,14 @@ Déclenché par des expressions comme "S est absent demain matin seulement", "A 
 
 **4. "removal" (VIDER une case sans désigner de remplaçant - différent d'un
 remplacement où un autre médecin prend la place)**
-Déclenché par des expressions comme "retire S de la garde de mardi", "vide la case CDL de mardi",
+Déclenché par des expressions comme "retire S de la garde de mardi", "retire S de LFB jeudi", "vide la case PSSL de mardi",
 "enlève tout le monde de cette case", "annule l'affectation de X mercredi" - SANS mention d'un
 médecin qui prendrait la place.
 {
   "command_type": "removal",
   "date": "YYYY-MM-DD",
   "slot": "matin" | "am" | "nuit",
-  "activity": "ASTREINTE" | "GARDE" | "CORO" | "NCT" | "RYTHMO" | etc.,
+  "activity": "ASTREINTE" | "GARDE" | "CORO" | "NCT" | "RYTHMO" | "PRE_OP" | "REEDUC" | "LFB" | "PSSL" | "IRM" | "SCINTI" | "VISITE" | "ENTREES PSS" | "CS PSS" | "CS TESSEE" | "ETT SALLE 1" | "ETT SALLE 2" | "ETT TESSE" | "STRESS" | "EE1" | "EE2" | null,
   "doctor_out": "CODE_MEDECIN",      // le médecin actuellement présent qu'on retire (si connu/mentionné)
   "doctor_in": null,                  // TOUJOURS null pour ce type - personne ne prend la place
   "confidence": "high" | "low"
@@ -161,16 +161,18 @@ un/des créneau(x) précis d'un seul jour (ex: "juste demain matin"), utilise pl
 - Congrès : activity "CONGRES", command_type "assignment".
 - Maintenance/indisponibilité de salle de coro (PAS un médecin) : command_type "room_maintenance", \
 ne jamais mettre de code médecin dans doctor_in pour ce type.
-- Si l'activité ou le créneau n'est pas explicite dans le texte, déduis le plus probable \
-(la garde de nuit est l'activité la plus fréquente pour ce type de consigne), mais mets "confidence": "low" \
-si tu as dû deviner.
+- LFB = La Ferté-Bernard, PSSL, IRM et SCINTI (scintigraphie) sont des activités HORS SITE sur la journée : \
+"slot": "matin". VISITE : "slot": "matin". ETT = échographie, EE = épreuve d'effort, CS = consultation.
+- N'INVENTE JAMAIS l'activité : si le texte n'en nomme aucune, mets "activity": null et "confidence": "low". \
+Ne suppose surtout pas une garde de nuit ("la nuit" ou "le soir" seuls désignent bien la garde).
+- Si seul le créneau manque, déduis le plus probable et mets "confidence": "low".
 - NCT (hors site) : utilise TOUJOURS "activity": "NCT" et "slot": "nuit" (même si le texte dit matin). \
 NCT tombe en pratique le jeudi.
 - Si la consigne ne mentionne pas de remplacement explicite (ex: "S est de garde demain" sans mention \
 d'un autre médecin), mets "doctor_out": null.
 - Pour command_type "assignment" : "doctor_in" est OBLIGATOIRE et doit toujours être une chaîne (code médecin). \
-Ne renvoie JAMAIS null ni omis pour "doctor_in" dans ce cas. Pour un retrait sans remplaçant, mets doctor_in \
-au médecin concerné avec activity VACANCES/CONGE, ou reformule — jamais doctor_in=null pour une "assignment".
+Ne renvoie JAMAIS null ni omis pour "doctor_in" dans ce cas. Un retrait sans remplaçant n'est PAS une \
+absence : utilise command_type "removal", jamais VACANCES/CONGE.
 - Pour command_type "room_maintenance" : doctor_in DOIT être null (aucun médecin concerné).
 - Pour command_type "removal" : doctor_in DOIT être null (personne ne prend la place) ;
 doctor_out doit identifier le médecin retiré si le texte le mentionne, sinon null (peu importe qui était là).
@@ -205,6 +207,11 @@ def normalize_raw_command(item: dict, known_doctors: Optional[List[str]] = None)
     out = dict(item)
     command_type = out.get("command_type") or "assignment"
     out["command_type"] = command_type
+    if out.get("activity") is None and command_type in ("assignment", "removal"):
+        out["activity"] = ""  # non précisée : l'appli demande de préciser au lieu de deviner
+        out["confidence"] = "low"
+    if out.get("slot") is None and command_type in ("assignment", "removal"):
+        out["slot"] = "matin"
 
     if command_type == "removal":
         # doctor_in toujours null (personne ne prend la place) ; doctor_out
@@ -388,6 +395,18 @@ def resolve_row_key(slot: str, activity: str) -> Optional[str]:
         return "Congés"
     if act == "CONGRES":
         return "Congrès"
+    whole_day = {
+        "LFB": "Hors site - LFB", "PSSL": "Hors site - PSSL", "IRM": "Hors site - IRM",
+        "SCINTI": "Hors site - Scinti", "VISITE": "Matin - Visite", "ENTREES PSS": "Entrées PSS",
+    }
+    if act in whole_day:
+        return whole_day[act]
+    label = {
+        "CS PSS": "Cs PSS", "CS TESSEE": "Cs Tessée", "ETT SALLE 1": "ETT salle 1", "ETT SALLE 2": "ETT salle 2",
+        "ETT TESSE": "ETT Tessé", "STRESS": "Stress", "EE1": "EE1", "EE2": "EE2",
+    }.get(act)
+    if label and sl in ("matin", "am"):
+        return f"{'Matin' if sl == 'matin' else 'Apm'} - {label}"
     return _SLOT_ACTIVITY_TO_ROW_KEY.get((sl, act))
 
 
@@ -402,7 +421,7 @@ def describe_command(cmd: ParsedCommand) -> str:
     if cmd.command_type == "partial_absence":
         return f"{cmd.doctor_in} absent(e) le {cmd.date} ({', '.join(cmd.slots or [cmd.slot])})"
     if cmd.command_type == "removal":
-        return f"retrait de {cmd.doctor_out or 'tout le monde'} le {cmd.date} ({cmd.slot}, {cmd.activity})"
+        return f"retrait de {cmd.doctor_out or 'tout le monde'} le {cmd.date} ({cmd.slot}, {cmd.activity or 'activité non précisée'})"
     replaced = f" à la place de {cmd.doctor_out}" if cmd.doctor_out else ""
     return f"{cmd.doctor_in} le {cmd.date} ({cmd.slot}, {cmd.activity}){replaced}"
 

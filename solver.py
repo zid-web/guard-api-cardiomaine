@@ -8,9 +8,23 @@ from datetime import date, timedelta
 from typing import List, Dict, Optional, Literal, Set, Tuple, Any
 from pydantic import BaseModel
 import enum
+import os
 import re
+import time
 
 from config import load_default_rules, merge_rules, half_days_off_as_dict, fixed_exclusions_as_dict
+
+# Recherche : durée max d'un essai, durée max replis + explication compris (secondes)
+SOLVER_TIME_LIMIT = float(os.environ.get("SOLVER_TIME_LIMIT", "30"))
+SOLVER_TOTAL_BUDGET = float(os.environ.get("SOLVER_TOTAL_BUDGET", "75"))
+SOLVER_WORKERS = max(1, int(os.environ.get("SOLVER_WORKERS", "8")))
+# Au-dessus de toute autre pénalité (interdit de l'appli : 3000)
+MANUAL_ENTRY_WEIGHT = 20000
+# Le texte « Aucune solution trouvée » est reconnu par l'appli : ne pas le modifier.
+NO_SOLUTION_WARNING = "Aucune solution trouvée par le solveur"
+TIMEOUT_WARNING = (
+    "Le solveur a manqué de temps (serveur lent) : ce n'est pas une impossibilité, relancez « Générer »."
+)
 
 # ============================================================
 # 1. MODÈLES DE DONNÉES (entrée / sortie)
@@ -165,6 +179,12 @@ class GenerateWeekResponse(BaseModel):
     warnings: List[str] = []
     applied_rules: Optional[Dict[str, Any]] = None  # accusé de réception de app_rules
     rules_version: Optional[int] = None
+    # Issue de la recherche : OPTIMAL | FEASIBLE (solution, optimum non prouvé) | INFEASIBLE
+    # (règles contradictoires) | UNKNOWN (temps écoulé sans solution). L'appli s'en sert pour
+    # expliquer un échec au lieu de deviner d'après le texte des avertissements.
+    solve_status: Optional[str] = None
+    solve_seconds: Optional[float] = None
+    relaxed: List[str] = []  # consignes abandonnées pour obtenir une solution
 
 # ============================================================
 # 2. UTILITAIRES
@@ -367,7 +387,12 @@ HORS_SITE_CONFIG = {
 # 3. SOLVEUR PRINCIPAL
 # ============================================================
 
-def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
+def _solve_week(
+    req: GenerateWeekRequest,
+    time_limit: float,
+    first_solution_only: bool = False,
+) -> GenerateWeekResponse:
+    """Construit le modèle et lance UNE recherche. Voir `generate_week` pour les replis."""
     warnings = []
     week_start = date.fromisoformat(req.week_start_date)
     days = jours_semaine(week_start)
@@ -876,6 +901,8 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
     mercredi_am_maintenance = is_room_under_maintenance(days[mercredi_idx], "am", req.room_maintenance)
     if "MERCREDI" in HOLIDAY_DAYS:
         pass  # mercredi férié : pas de Coro
+    elif "Apm - Coro||MERCREDI" in (req.existing_schedule or {}):
+        pass  # case saisie (ou vidée) à la main : elle prime sur le créneau fixe
     elif mercredi_am_maintenance:
         warnings.append("Coro mercredi après-midi : salle en maintenance - créneau non couvert.")
     elif "O" in medecins_map and not (
@@ -918,6 +945,8 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
     else:
         vendredi_coro_slots = [("matin", "M"), ("am", "W")]
     for slot, preferred in vendredi_coro_slots:
+        if f"{'Matin' if slot == 'matin' else 'Apm'} - Coro||VENDREDI" in (req.existing_schedule or {}):
+            continue  # case saisie (ou vidée) à la main : elle prime sur l'alternance M/W
         if is_room_under_maintenance(days[vendredi_idx], slot, req.room_maintenance):
             warnings.append(f"Coro vendredi {slot} : salle en maintenance - créneau non couvert.")
             continue
@@ -2055,11 +2084,17 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
             model.Add(has_astreinte + has_garde <= 1)
 
     # --- 10. Préservation des saisies manuelles ---
+    # Pénalité écrasante plutôt qu'égalité dure : la saisie est respectée dès que c'est
+    # possible, mais une saisie contraire à une règle fixe ne rend plus TOUTE la semaine
+    # infaisable. Les écarts sont signalés après résolution ; l'appli conserve de toute
+    # façon la case saisie.
+    manual_penalties: List[Any] = []
+    manual_checks: List[tuple] = []  # (médecin, row_key, day_name, var, valeur attendue)
     if req.existing_schedule:
         for combined_key, doctors in req.existing_schedule.items():
             row_key, _, day_name = combined_key.partition("||")
             slot, activity = map_row_key_to_slot_activity(row_key)
-            if slot is None or activity is None:
+            if slot is None or activity is None or day_name not in DAY_NAMES_FR:
                 continue
             day_idx = DAY_NAMES_FR.index(day_name)
             # Forcer les médecins présents à 1 - le solveur ne doit JAMAIS
@@ -2071,7 +2106,8 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
             for doc in doctors:
                 var = x.get((doc, day_idx, slot, activity))
                 if var is not None:
-                    model.Add(var == 1)
+                    manual_penalties.append(MANUAL_ENTRY_WEIGHT * (1 - var))
+                    manual_checks.append((doc, row_key, day_name, var, 1))
                 else:
                     warnings.append(
                         f"⚠️ Saisie manuelle non honorée : {doc} sur {row_key} ({day_name}) "
@@ -2082,7 +2118,8 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
                 if doc not in doctors:
                     var = x.get((doc, day_idx, slot, activity))
                     if var is not None:
-                        model.Add(var == 0)
+                        manual_penalties.append(MANUAL_ENTRY_WEIGHT * var)
+                        manual_checks.append((doc, row_key, day_name, var, 0))
 
     # Lun-Ven : ATL Matin/Midi = LA MÊME affectation que Coro matin/apm (pas
     # juste le même pool éligible) - confirmé DOC022 (28/07/2026). Concerne
@@ -2492,13 +2529,24 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
         - historical_bonus - hors_site_bonus - reeduc_bonus - entrees_pss_bonus - p_wednesday_bonus - doublon_bonus - combo_bonus
         - garde_continuity_bonus - garde_eve_off_bonus
         - (sum(app_rules_bonus_terms) if app_rules_bonus_terms else 0)
+        + (sum(manual_penalties) if manual_penalties else 0)
     )
 
 
     # --- 12. Résolution ---
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = 10.0
+    solver.parameters.max_time_in_seconds = max(1.0, time_limit)
+    # Nombre de stratégies FIXE. Par défaut OR-Tools en lance une par cœur de la machine hôte :
+    # le résultat dépendait du serveur. À partir de 8, le portefeuille contient la recherche
+    # par noyaux, qui prouve l'optimum en ~1 s de calcul ; en dessous il ne l'atteint pas en 40 s
+    # (mesuré à 0,15 CPU, la part allouée par Render).
+    solver.parameters.num_search_workers = SOLVER_WORKERS
+    if first_solution_only:
+        solver.parameters.stop_after_first_solution = True
+    started = time.monotonic()
     status = solver.Solve(model)
+    solve_seconds = round(time.monotonic() - started, 2)
+    status_name = solver.StatusName(status)
 
     # --- 13. Extraction des résultats ---
     assignments: List[Assignment] = []
@@ -2513,6 +2561,13 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
         applied_rules_summary.pop("_forbidden_vars", None)
 
     if status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        for doc, row_key, day_name, var, expected in manual_checks:
+            if solver.Value(var) != expected:
+                warnings.append(
+                    f"⚠️ Saisie manuelle non honorée par le solveur : {doc} "
+                    f"{'sur' if expected else 'maintenu sur'} {row_key} ({day_name}) - "
+                    f"une règle fixe {'l’interdit' if expected else 'l’impose'}, vérifiez cette case."
+                )
         for (doc, d_idx, slot, activity), var in x.items():
             if solver.Value(var) == 1:
                 is_historical = activity.startswith("HIST::")
@@ -2637,19 +2692,9 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
                     ))
 
     else:
-        if req.app_rules:
-            # Les consignes de l'appli ne doivent jamais rendre la semaine infaisable :
-            # on régénère sans elles (l'appli les applique ensuite après génération).
-            retry = generate_week(req.model_copy(update={"app_rules": None}))
-            # Sans les consignes non plus : le blocage vient des règles propres du solveur,
-            # inutile d'accuser les consignes de l'appli.
-            if not any("Aucune solution" in w for w in retry.warnings):
-                retry.warnings.append(
-                    "Consignes de l'appli (app_rules) incompatibles avec les règles du solveur cette semaine : "
-                    "génération sans elles, règles appliquées après génération."
-                )
-            return retry
-        warnings.append("Aucune solution trouvée par le solveur")
+        warnings.append(
+            NO_SOLUTION_WARNING if status == cp_model.INFEASIBLE else TIMEOUT_WARNING
+        )
 
     # --- 13bis. Lignes dérivées (non optimisées par le solveur) ---
     # Vacances : reflète directement req.vacations pour les jours de la semaine en cours.
@@ -2743,4 +2788,97 @@ def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
         warnings=warnings,
         applied_rules=applied_rules_summary,
         rules_version=(req.app_rules or {}).get("version") if applied_rules_summary else None,
+        solve_status=status_name,
+        solve_seconds=solve_seconds,
     )
+
+
+# ============================================================
+# 5. POINT D'ENTRÉE : RECHERCHE, REPLIS, EXPLICATION
+# ============================================================
+
+def _solved(resp: GenerateWeekResponse) -> bool:
+    return resp.solve_status in ("OPTIMAL", "FEASIBLE")
+
+
+def _overlaps_week(start: str, end: str, week_start: date) -> bool:
+    return date.fromisoformat(start) <= week_start + timedelta(days=6) and date.fromisoformat(end) >= week_start
+
+
+def explain_infeasible(req: GenerateWeekRequest, deadline: float) -> List[str]:
+    """Cherche quelle donnée, retirée SEULE, rend la semaine de nouveau possible."""
+    week_start = date.fromisoformat(req.week_start_date)
+    trials: List[Tuple[str, Dict[str, Any]]] = []
+    for key in req.existing_schedule or {}:
+        row, _, day = key.partition("||")
+        trials.append((f"la saisie « {row} » du {day.lower()}",
+                       {"existing_schedule": {k: v for k, v in req.existing_schedule.items() if k != key}}))
+    for field, label in (("vacations", "le congé de"), ("congres", "le congrès de")):
+        entries = getattr(req, field)
+        for doc in dict.fromkeys(v.doctor_id for v in entries if _overlaps_week(v.start_date, v.end_date, week_start)):
+            trials.append((f"{label} {doc}", {field: [v for v in entries if v.doctor_id != doc]}))
+    for i, absence in enumerate(req.partial_absences):
+        trials.append((f"l'absence ponctuelle de {absence.doctor_id}",
+                       {"partial_absences": req.partial_absences[:i] + req.partial_absences[i + 1:]}))
+    if any(_overlaps_week(m.start_date, m.end_date, week_start) for m in req.room_maintenance):
+        trials.append(("la maintenance de la salle de coro", {"room_maintenance": []}))
+    if req.weekend_astreinte_combo:
+        trials.append(("le week-end combiné garde + astreinte", {"weekend_astreinte_combo": False}))
+    if req.rules_override:
+        trials.append(("les éligibilités transmises par l'appli", {"rules_override": None}))
+
+    causes: List[str] = []
+    for label, update in trials:
+        remaining = deadline - time.monotonic()
+        if remaining < 2 or len(causes) >= 3:
+            break
+        if _solved(_solve_week(req.model_copy(update=update), min(8.0, remaining), first_solution_only=True)):
+            causes.append(label)
+    return causes
+
+
+def generate_week(req: GenerateWeekRequest) -> GenerateWeekResponse:
+    """
+    Génère la semaine. Si les règles se contredisent, abandonne par étapes les consignes les
+    moins contraignantes (l'appli les réapplique après génération), puis explique le blocage.
+    Un simple manque de temps n'est jamais présenté comme une impossibilité.
+    """
+    deadline = time.monotonic() + SOLVER_TOTAL_BUDGET
+    first = _solve_week(req, SOLVER_TIME_LIMIT)
+    if _solved(first):
+        return first
+
+    relaxed: List[str] = []
+    current = req
+    for field, empty, message in (
+        ("app_rules", None,
+         "Consignes de l'appli (app_rules) incompatibles avec les règles du solveur cette semaine : "
+         "génération sans elles, règles appliquées après génération."),
+        ("historical_patterns", {},
+         "Habitudes de l'historique ignorées cette semaine : elles empêchaient toute solution."),
+    ):
+        if not getattr(current, field):
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining < 2:
+            break
+        current = current.model_copy(update={field: empty})
+        relaxed.append(field)
+        attempt = _solve_week(current, min(SOLVER_TIME_LIMIT, remaining))
+        if _solved(attempt):
+            if first.solve_status == "INFEASIBLE":
+                attempt.warnings.append(message)
+            else:
+                attempt.warnings.append(
+                    f"Recherche simplifiée faute de temps (sans {', '.join(relaxed)}) : "
+                    "relancez « Générer » pour un résultat complet."
+                )
+            attempt.relaxed = relaxed
+            return attempt
+
+    if first.solve_status == "INFEASIBLE":
+        # `current` (allégé) si lui aussi est contradictoire : les causes trouvées sont alors les vraies
+        for cause in explain_infeasible(current, deadline):
+            first.warnings.append(f"Blocage possible : sans {cause}, une solution existe.")
+    first.relaxed = relaxed
+    return first

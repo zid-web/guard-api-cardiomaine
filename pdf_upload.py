@@ -20,6 +20,7 @@ d'être injectée dans le solveur.
 
 import base64
 import json
+import os
 from typing import Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
@@ -30,7 +31,12 @@ import anthropic
 from llm_json import parse_llm_json
 from solver import map_row_key_to_slot_activity
 
-client = anthropic.Anthropic()
+MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-4-6")
+client = anthropic.Anthropic(timeout=180.0, max_retries=1)
+
+MAX_PDF_BYTES = 12 * 1024 * 1024
+# Une page aux dimensions démesurées remplirait la mémoire (512 Mo sur Render) une fois convertie.
+MAX_IMAGE_SIDE_PX = 3000
 
 # Les tableaux complets (toutes les lignes + cellules) dépassent souvent 4k tokens.
 # Une troncature mid-JSON provoquait : "Expecting value: line N column M".
@@ -87,15 +93,18 @@ class PdfUploadResponse(BaseModel):
 # Étape 1 : PDF -> image
 # ============================================================
 
-def pdf_to_image_base64(file_bytes: bytes, dpi: int = 200) -> str:
+def pdf_to_image_base64(file_bytes: bytes, dpi: int = 200) -> Tuple[str, int]:
+    """Première page en PNG (base64) et nombre total de pages."""
     try:
-        doc = fitz.open(stream=file_bytes, filetype="pdf")
-        page = doc[0]
-        pix = page.get_pixmap(dpi=dpi)
-        png_bytes = pix.tobytes("png")
-        return base64.b64encode(png_bytes).decode("utf-8")
+        with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+            page = doc[0]
+            longest = max(page.rect.width, page.rect.height, 1)
+            zoom = min(dpi / 72, MAX_IMAGE_SIDE_PX / longest)
+            pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+            return base64.b64encode(pix.tobytes("png")).decode("utf-8"), doc.page_count
     except Exception as e:
-        raise HTTPException(status_code=422, detail=f"PDF illisible : {str(e)}")
+        print(f"[pdf] lecture en échec: {type(e).__name__}: {e}", flush=True)
+        raise HTTPException(status_code=422, detail="PDF illisible, protégé ou vide.")
 
 
 # ============================================================
@@ -143,7 +152,7 @@ Règles importantes :
 
 def _call_claude_vision(image_b64: str, user_text: str, max_tokens: int = PDF_EXTRACTION_MAX_TOKENS):
     return client.messages.create(
-        model="claude-sonnet-4-6",
+        model=MODEL,
         max_tokens=max_tokens,
         system=EXTRACTION_SYSTEM_PROMPT,
         messages=[
@@ -171,7 +180,7 @@ def _call_claude_vision(image_b64: str, user_text: str, max_tokens: int = PDF_EX
 def _repair_json_via_claude(broken_text: str) -> dict:
     """Dernier recours : demander à Claude de renvoyer UNIQUEMENT un JSON valide."""
     response = client.messages.create(
-        model="claude-sonnet-4-6",
+        model=MODEL,
         max_tokens=PDF_EXTRACTION_MAX_TOKENS,
         system=(
             "Tu répares du JSON malformé. Réponds UNIQUEMENT avec un objet JSON valide, "
@@ -194,7 +203,7 @@ def _repair_json_via_claude(broken_text: str) -> dict:
 
 
 def extract_planning_from_pdf(file_bytes: bytes) -> PdfExtractionResult:
-    image_b64 = pdf_to_image_base64(file_bytes)
+    image_b64, page_count = pdf_to_image_base64(file_bytes)
     raw_text = ""
 
     try:
@@ -225,7 +234,12 @@ def extract_planning_from_pdf(file_bytes: bytes) -> PdfExtractionResult:
             else:
                 data = _repair_json_via_claude(raw_text)
 
-        return PdfExtractionResult(**data)
+        result = PdfExtractionResult(**data)
+        if page_count > 1:
+            result.warnings.insert(
+                0, f"PDF de {page_count} pages : seule la première a été lue. Importez les autres séparément."
+            )
+        return result
     except json.JSONDecodeError as e:
         raise HTTPException(
             status_code=422,
@@ -239,9 +253,10 @@ def extract_planning_from_pdf(file_bytes: bytes) -> PdfExtractionResult:
     except HTTPException:
         raise
     except Exception as e:
+        print(f"[pdf] extraction en échec: {type(e).__name__}: {e}", flush=True)
         raise HTTPException(
             status_code=502,
-            detail=f"Erreur lors de l'extraction du PDF : {str(e)}"
+            detail="Le service de lecture du PDF est indisponible. Réessayez dans un instant."
         )
 
 

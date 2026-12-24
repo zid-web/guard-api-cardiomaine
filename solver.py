@@ -692,6 +692,14 @@ def _solve_week(
     # données. Si le front envoie aussi ces row_key dans historical_patterns (par
     # ex. via un ancien calcul générique), on les ignore ici volontairement pour
     # ne pas créer deux jeux de variables concurrents pour la même case.
+    # Cases vidées ou fermées par l'admin : un créneau fixe ne les remplit pas et ne bloque
+    # donc pas la journée du médecin (LFB du 18/02/2027 : S retiré puis reposé).
+    EMPTIED_CELLS = {
+        (c.get("row"), c.get("day"))
+        for key in ("cleared_cells", "closed_slots")
+        for c in ((req.app_rules or {}).get(key) or [])
+        if isinstance(c, dict)
+    }
     hors_site_vars: Dict[tuple, Any] = {}  # (row_key, d_idx) -> {doc_id: BoolVar}
     hors_site_priority_bonus = []
     combo_priority_bonus = []  # préférence souple pour les ancres combo weekend désignées
@@ -733,6 +741,8 @@ def _solve_week(
 
             for (day_name, slot), candidates in slot_candidates.items():
                 d_idx = DAY_NAMES_FR.index(day_name)
+                if (row_key, day_name) in EMPTIED_CELLS:
+                    continue
                 short_name = row_key.split(" - ", 1)[1] if " - " in row_key else row_key
                 if is_activity_suspended(days[d_idx], short_name, req.activity_maintenance):
                     warnings.append(f"{row_key} suspendu(e) le {day_name} (maintenance) - non couvert cette semaine.")
@@ -835,7 +845,7 @@ def _solve_week(
     # pssl_b_active / pssl_z_active) - PAS calculées par le solveur (même
     # raisonnement que VISITE). Toutes deux "journée entière" (bloquent aussi
     # l'après-midi, cf. full_day_hors_site_vars).
-    if req.lfb_doctor:
+    if req.lfb_doctor and ("Hors site - LFB", "JEUDI") not in EMPTIED_CELLS:
         jeudi_idx = DAY_NAMES_FR.index("JEUDI")
         LFB_POOL = ["H", "S", "G"]
         if is_activity_suspended(days[jeudi_idx], "LFB", req.activity_maintenance):
@@ -865,7 +875,7 @@ def _solve_week(
                 if winner != req.lfb_doctor:
                     warnings.append(f"LFB : {req.lfb_doctor} indisponible ce jeudi, repli sur {winner}.")
 
-    if req.pssl_doctor:
+    if req.pssl_doctor and ("Hors site - PSSL", "JEUDI") not in EMPTIED_CELLS:
         jeudi_idx = DAY_NAMES_FR.index("JEUDI")
         PSSL_POOL = ["B", "Z"]
         if is_activity_suspended(days[jeudi_idx], "PSSL", req.activity_maintenance):

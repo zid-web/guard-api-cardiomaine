@@ -155,3 +155,14 @@ def test_vocal_activite_jamais_supposee():
                                 ("matin", "VISITE", "Matin - Visite"), ("nuit", "GARDE", "Garde Nuit")]:
         assert voice_command.resolve_row_key(slot, activity) == row
     assert voice_command.resolve_row_key("matin", "") is None
+
+
+def test_case_hors_site_videe_reste_vide():
+    """LFB / PSSL vidées par l'admin : non remplies, et le médecin redevient disponible."""
+    cleared = [{"row": "Hors site - LFB", "day": "JEUDI"}, {"row": "Hors site - PSSL", "day": "JEUDI"}]
+    kw = dict(week_start_date="2027-02-15", lfb_doctor="S", pssl_doctor="B")
+    sites = lambda r: sorted((a.activity, a.doctor) for a in r.assignments if a.activity in ("LFB", "PSSL"))
+    assert sites(generate_week(GenerateWeekRequest(**_body(**kw)))) == [("LFB", "S"), ("PSSL", "B")]
+    for rules in ({"cleared_cells": cleared}, {"closed_slots": cleared}):
+        r = generate_week(GenerateWeekRequest(**_body(**kw, app_rules=rules)))
+        assert r.solve_status == "OPTIMAL" and not r.relaxed and sites(r) == []

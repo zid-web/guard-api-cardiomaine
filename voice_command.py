@@ -176,6 +176,10 @@ absence : utilise command_type "removal", jamais VACANCES/CONGE.
 - Pour command_type "room_maintenance" : doctor_in DOIT être null (aucun médecin concerné).
 - Pour command_type "removal" : doctor_in DOIT être null (personne ne prend la place) ;
 doctor_out doit identifier le médecin retiré si le texte le mentionne, sinon null (peu importe qui était là).
+- Le texte est souvent DICTÉ : une lettre isolée peut être transcrite par un mot de même son \
+("baie"/"bée" = B, "j'ai"/"jet" = G, "eau"/"au" = O, "paie" = P, "aime" = M, "esse"/"est-ce" = S, \
+"cas" = K, "thé" = T, "hache" = H, "zed" = Z, "double v" = W). Là où un médecin est attendu, \
+retrouve le code connu correspondant et mets "confidence": "low".
 - Si tu hésites entre deux codes, choisis le plus probable et mets "confidence": "low".
 - Si le texte liste PLUSIEURS dates NCT (ex: "2026-09-10 → M"), réponds avec un objet :
   { "commands": [ {…}, {…} ] } où chaque élément suit le format ci-dessus (activity NCT, slot nuit).

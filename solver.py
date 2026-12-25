@@ -700,6 +700,13 @@ def _solve_week(
         for c in ((req.app_rules or {}).get(key) or [])
         if isinstance(c, dict)
     }
+    # Médecins retirés d'une case par l'admin : un créneau fixe ou une rotation ne les y remet pas.
+    REMOVED_FROM_CELL = {
+        (c.get("row"), c.get("day"), doc)
+        for c in ((req.app_rules or {}).get("removed_doctors") or [])
+        if isinstance(c, dict)
+        for doc in (c.get("doctors") or [])
+    }
     hors_site_vars: Dict[tuple, Any] = {}  # (row_key, d_idx) -> {doc_id: BoolVar}
     hors_site_priority_bonus = []
     combo_priority_bonus = []  # préférence souple pour les ancres combo weekend désignées
@@ -755,7 +762,7 @@ def _solve_week(
 
                 winner = None
                 for doc_id in ordered:
-                    if doc_id not in medecins_map:
+                    if doc_id not in medecins_map or (row_key, day_name, doc_id) in REMOVED_FROM_CELL:
                         continue
                     if is_on_vacation(doc_id, days[d_idx], req.vacations) or is_on_vacation(doc_id, days[d_idx], req.congres):
                         continue
@@ -859,7 +866,7 @@ def _solve_week(
             candidates = [req.lfb_doctor] + [d for d in LFB_POOL if d != req.lfb_doctor]
             winner = None
             for doc in candidates:
-                if doc not in medecins_map:
+                if doc not in medecins_map or ("Hors site - LFB", "JEUDI", doc) in REMOVED_FROM_CELL:
                     continue
                 if is_on_vacation(doc, days[jeudi_idx], req.vacations) or is_on_vacation(doc, days[jeudi_idx], req.congres):
                     continue
@@ -886,7 +893,7 @@ def _solve_week(
             candidates = [req.pssl_doctor] + [d for d in PSSL_POOL if d != req.pssl_doctor]
             winner = None
             for doc in candidates:
-                if doc not in medecins_map:
+                if doc not in medecins_map or ("Hors site - PSSL", "JEUDI", doc) in REMOVED_FROM_CELL:
                     continue
                 if is_on_vacation(doc, days[jeudi_idx], req.vacations) or is_on_vacation(doc, days[jeudi_idx], req.congres):
                     continue

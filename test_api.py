@@ -166,3 +166,8 @@ def test_case_hors_site_videe_reste_vide():
     for rules in ({"cleared_cells": cleared}, {"closed_slots": cleared}):
         r = generate_week(GenerateWeekRequest(**_body(**kw, app_rules=rules)))
         assert r.solve_status == "OPTIMAL" and not r.relaxed and sites(r) == []
+    # Seul le médecin retiré est écarté : un autre du groupe est proposé
+    removed = [{"row": "Hors site - LFB", "day": "JEUDI", "doctors": ["S"]}, {"row": "Hors site - PSSL", "day": "JEUDI", "doctors": ["B"]}]
+    r = generate_week(GenerateWeekRequest(**_body(**kw, app_rules={"removed_doctors": removed})))
+    got = dict(sites(r))
+    assert r.solve_status == "OPTIMAL" and got["LFB"] in ("H", "G") and got["PSSL"] == "Z"

@@ -171,3 +171,15 @@ def test_case_hors_site_videe_reste_vide():
     r = generate_week(GenerateWeekRequest(**_body(**kw, app_rules={"removed_doctors": removed})))
     got = dict(sites(r))
     assert r.solve_status == "OPTIMAL" and got["LFB"] in ("H", "G") and got["PSSL"] == "Z"
+
+
+def test_a_jamais_stress_et_congres_absent():
+    """A jamais proposé au Stress ; un médecin en congrès n'est affecté à aucune tâche."""
+    hist = {r: {d: {"doctors": ["A"], "frequency": {"A": 9}, "total_weeks": 9} for d in ("LUNDI", "MARDI", "JEUDI")}
+            for r in ("Matin - Stress", "Apm - Stress")}
+    congres = [{"doctor_id": "H", "start_date": "2027-02-15", "end_date": "2027-02-21", "type": "congrès"}]
+    r = generate_week(GenerateWeekRequest(**_body(week_start_date="2027-02-15", historical_patterns=hist, congres=congres)))
+    assert r.solve_status in ("OPTIMAL", "FEASIBLE")
+    assert not [a for a in r.assignments if a.doctor == "A" and "Stress" in a.activity]
+    # (la ½ journée libre habituelle reste listée, ce n'est pas une tâche)
+    assert {a.activity for a in r.assignments if a.doctor == "H"} <= {"CONGRES", "DEMI_JOURNEE_LIBRE"}

@@ -206,6 +206,8 @@ ACTIVITIES = ["ASTREINTE", "GARDE", "CORO", "NCT", "REEDUC", "PRE_OP", "RYTHMO"]
 # proposition du médecin partenaire pour les cases où elle est déjà présente.
 NURSES = {"Val", "Véro", "Laura"}
 STRESS_PARTNER_POOL = ["Z", "B", "D", "H", "G", "S", "K"]
+# A ne fait jamais de Stress (consigne 25/12/2026), même appris de l'historique.
+STRESS_EXCLUDED = {"A"}
 EE_PARTNER_POOL = ["Z", "B", "D", "K", "R", "O", "P", "U", "A", "M", "W", "V", "H", "S", "G"]
 STRESS_ROWS = {"Matin - Stress", "Apm - Stress"}
 EE_ROWS = {"Matin - EE1", "Apm - EE1", "Matin - EE2", "Apm - EE2"}
@@ -393,6 +395,10 @@ def _solve_week(
     first_solution_only: bool = False,
 ) -> GenerateWeekResponse:
     """Construit le modèle et lance UNE recherche. Voir `generate_week` pour les replis."""
+    # Congrès = congé (consigne 25/12/2026) : absent pour toutes les règles. `own_vacations`
+    # garde les congés seuls, pour ne pas retranscrire un congrès sur la ligne Congés.
+    own_vacations = req.vacations
+    req = req.model_copy(update={"vacations": [*req.vacations, *req.congres]})
     warnings = []
     week_start = date.fromisoformat(req.week_start_date)
     days = jours_semaine(week_start)
@@ -1033,6 +1039,8 @@ def _solve_week(
                 if is_on_vacation(doc_id, days[d_idx], req.vacations) or is_on_vacation(doc_id, days[d_idx], req.congres):
                     continue
                 # Restrictions strictes de périmètres par activité (Cs PSS, Cs Tessée, ETT, EE, ETT Tessée)
+                if row_key in STRESS_ROWS and doc_id in STRESS_EXCLUDED:
+                    continue
                 if row_key.endswith("Cs PSS") and doc_id not in CS_PSS_ALLOWED:
                     continue
                 if row_key.endswith("Cs Tessée") and doc_id not in CS_TESSEE_ALLOWED:
@@ -2716,7 +2724,7 @@ def _solve_week(
     # --- 13bis. Lignes dérivées (non optimisées par le solveur) ---
     # Vacances : reflète directement req.vacations pour les jours de la semaine en cours.
     # Congé : contenu systématiquement identique à Vacances (retranscription automatique).
-    for v in req.vacations:
+    for v in own_vacations:
         v_start = date.fromisoformat(v.start_date)
         v_end = date.fromisoformat(v.end_date)
         for d_idx, day in enumerate(days):
